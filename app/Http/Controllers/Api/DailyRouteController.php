@@ -72,6 +72,7 @@ class DailyRouteController extends Controller
         if ($validator->fails()) {
             throw new ValidationException($validator);
         }
+        
 
         try {
             $payload = $validator->validated();
