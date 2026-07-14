@@ -24,11 +24,12 @@ class DailyRouteController extends Controller
             'current_position.latitude'         => ['nullable', 'numeric', 'between:-90,90'],
             'current_position.longitude'        => ['nullable', 'numeric', 'between:-180,180'],
             'deliveries'                        => ['required', 'array', 'min:1'],
-            'deliveries.*.id'                   => ['required'],
+            'deliveries.*.id'                   => ['nullable', 'max:100'],
             'deliveries.*.address'              => ['nullable', 'string', 'max:255'],
             'deliveries.*.latitude'             => ['required', 'numeric', 'between:-90,90'],
             'deliveries.*.longitude'            => ['required', 'numeric', 'between:-180,180'],
             'deliveries.*.city'                 => ['nullable', 'string', 'max:255'],
+            'deliveries.*.cep'                  => ['nullable', 'string', 'max:10'],
             'deliveries.*.priority'             => ['nullable', 'integer', 'min:1', 'max:10'],
             'deliveries.*.service_time_seconds' => ['nullable', 'integer', 'min:0'],
         ]);

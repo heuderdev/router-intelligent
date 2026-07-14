@@ -11,7 +11,8 @@ return new class extends Migration
         Schema::create('delivery_stops', function (Blueprint $table) {
             $table->id();
             $table->foreignId('delivery_day_id')->constrained('delivery_days')->cascadeOnDelete();
-            $table->string('external_delivery_id', 100);
+            $table->string('external_delivery_id', 100)->nullable();
+            $table->string('cep', 10)->nullable();
             $table->string('address', 255)->nullable();
             $table->decimal('latitude', 10, 7);
             $table->decimal('longitude', 10, 7);
