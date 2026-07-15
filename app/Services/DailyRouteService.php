@@ -1,12 +1,14 @@
 <?php
 
-declare (strict_types = 1);
+declare(strict_types=1);
 
 namespace App\Services;
 
+use App\Jobs\RecalculateDailyRouteJob;
 use App\Models\DeliveryDay;
 use App\Models\DeliveryStop;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -32,20 +34,20 @@ class DailyRouteService
 
     public function startDay(int $userId, array $data): DeliveryDay
     {
-        return DB::transaction(function () use ($userId, $data): DeliveryDay {
-            $operationDate = trim((string) ($data['operation_date'] ?? ''));
+        $operationDate = trim((string) ($data['operation_date'] ?? ''));
 
-            if ($operationDate === '') {
-                throw new InvalidArgumentException('A data da operação é obrigatória.');
-            }
+        if ($operationDate === '') {
+            throw new InvalidArgumentException('A data da operação é obrigatória.');
+        }
 
-            if (isset($data['deliveries']) && ! is_array($data['deliveries'])) {
-                throw new InvalidArgumentException('O campo deliveries deve ser uma lista.');
-            }
+        if (! isset($data['deliveries']) || ! is_array($data['deliveries'])) {
+            throw new InvalidArgumentException('O campo deliveries deve ser uma lista.');
+        }
 
-            $day = DeliveryDay::updateOrCreate(
+        $day = DB::transaction(function () use ($userId, $data, $operationDate): DeliveryDay {
+            $day = DeliveryDay::query()->updateOrCreate(
                 [
-                    'user_id'        => $userId,
+                    'user_id' => $userId,
                     'operation_date' => $operationDate,
                 ],
                 array_merge(
@@ -54,11 +56,17 @@ class DailyRouteService
                 )
             );
 
-            $this->syncDeliveries($day, $data['deliveries'] ?? []);
-            $this->recalculateRoute($day->fresh());
+            $this->syncDeliveries($day, $data['deliveries']);
 
-            return $this->freshDay($day);
-        });
+            /** @var DeliveryDay $fresh */
+            $fresh = $day->fresh();
+
+            return $fresh;
+        }, 3);
+
+        $this->scheduleRouteRecalculation($userId, $operationDate, 0);
+
+        return $day;
     }
 
     public function updateCurrentPosition(
@@ -67,26 +75,31 @@ class DailyRouteService
         float $latitude,
         float $longitude
     ): DeliveryDay {
-        return DB::transaction(function () use (
+        $this->assertCoordinates($latitude, $longitude);
+
+        $day = DB::transaction(function () use (
             $userId,
             $operationDate,
             $latitude,
             $longitude
         ): DeliveryDay {
-            $this->assertCoordinates($latitude, $longitude);
-
             $day = $this->findDayOrFail($userId, $operationDate, true);
 
             $day->update([
-                'current_latitude'  => $latitude,
+                'current_latitude' => $latitude,
                 'current_longitude' => $longitude,
-                'last_position_at'  => now(),
+                'last_position_at' => now(),
             ]);
 
-            $this->recalculateRoute($day->fresh());
+            /** @var DeliveryDay $fresh */
+            $fresh = $day->fresh();
 
-            return $this->freshDay($day);
-        });
+            return $fresh;
+        }, 3);
+
+        $this->scheduleRouteRecalculation($userId, $operationDate, 10);
+
+        return $day;
     }
 
     /** Conclui somente um pacote. */
@@ -95,19 +108,25 @@ class DailyRouteService
         string $operationDate,
         string $deliveryId
     ): DeliveryDay {
-        return DB::transaction(function () use (
+        $day = DB::transaction(function () use (
             $userId,
             $operationDate,
             $deliveryId
         ): DeliveryDay {
-            $day   = $this->findDayOrFail($userId, $operationDate, true);
+            $day = $this->findDayOrFail($userId, $operationDate, true);
             $stops = $this->loadStopsByDeliveryIdsOrFail($day, [$deliveryId]);
 
             $this->markStopsCompleted($stops);
-            $this->recalculateRoute($day->fresh());
 
-            return $this->freshDay($day);
-        });
+            /** @var DeliveryDay $fresh */
+            $fresh = $day->fresh();
+
+            return $fresh;
+        }, 3);
+
+        $this->scheduleRouteRecalculation($userId, $operationDate, 0);
+
+        return $day;
     }
 
     /**
@@ -121,20 +140,73 @@ class DailyRouteService
         string $operationDate,
         array $deliveryIds
     ): DeliveryDay {
-        return DB::transaction(function () use (
+        $day = DB::transaction(function () use (
             $userId,
             $operationDate,
             $deliveryIds
         ): DeliveryDay {
-            $day   = $this->findDayOrFail($userId, $operationDate, true);
+            $day = $this->findDayOrFail($userId, $operationDate, true);
             $stops = $this->loadStopsByDeliveryIdsOrFail($day, $deliveryIds);
 
             $this->assertSingleLocation($stops);
             $this->markStopsCompleted($stops);
-            $this->recalculateRoute($day->fresh());
 
-            return $this->freshDay($day);
-        });
+            /** @var DeliveryDay $fresh */
+            $fresh = $day->fresh();
+
+            return $fresh;
+        }, 3);
+
+        $this->scheduleRouteRecalculation($userId, $operationDate, 0);
+
+        return $day;
+    }
+
+    public function recalculateRouteForDay(int $userId, string $operationDate): void
+    {
+        $day = $this->findDayOrFail($userId, $operationDate);
+
+        if ($day->current_latitude === null || $day->current_longitude === null) {
+            return;
+        }
+
+        $startLatitude = (float) $day->current_latitude;
+        $startLongitude = (float) $day->current_longitude;
+
+        if (! $this->validCoordinates($startLatitude, $startLongitude)) {
+            return;
+        }
+
+        /** @var array<int, DeliveryStop> $pendingStops */
+        $pendingStops = DeliveryStop::query()
+            ->where('delivery_day_id', $day->id)
+            ->where('status', 'pending')
+            ->get()
+            ->all();
+
+        [$validStops, $invalidStops] = $this->partitionStops($pendingStops);
+
+        $orderedGroups = $validStops === []
+            ? []
+            : $this->nearestNeighborByLocation(
+                $startLatitude,
+                $startLongitude,
+                $this->groupStopsByLocation($validStops)
+            );
+
+        DB::transaction(function () use ($day, $invalidStops, $orderedGroups): void {
+            $lockedDay = DeliveryDay::query()
+                ->whereKey($day->id)
+                ->lockForUpdate()
+                ->first();
+
+            if ($lockedDay === null) {
+                throw new RuntimeException('Dia de operação não encontrado.');
+            }
+
+            $this->clearRouteMetadata($invalidStops);
+            $this->persistRouteGroups($orderedGroups);
+        }, 3);
     }
 
     public function getCurrentRoute(int $userId, string $operationDate): array
@@ -152,18 +224,18 @@ class DailyRouteService
         $stops  = $this->buildRouteResponseStops($day, $groups);
 
         return [
-            'operation_date'   => $day->operation_date->toDateString(),
+            'operation_date' => $day->operation_date->toDateString(),
             'current_position' => [
-                'latitude'         => $day->current_latitude !== null
+                'latitude' => $day->current_latitude !== null
                     ? (float) $day->current_latitude
                     : null,
-                'longitude'        => $day->current_longitude !== null
+                'longitude' => $day->current_longitude !== null
                     ? (float) $day->current_longitude
                     : null,
                 'last_position_at' => $day->last_position_at?->toDateTimeString(),
             ],
-            'estimated_time'   => $this->calculateRouteSummary($stops),
-            'stops'            => $stops->all(),
+            'estimated_time' => $this->calculateRouteSummary($stops),
+            'stops' => $stops->all(),
         ];
     }
 
@@ -193,6 +265,31 @@ class DailyRouteService
         }
 
         return implode(', ', $parts);
+    }
+
+    private function scheduleRouteRecalculation(
+        int $userId,
+        string $operationDate,
+        int $delaySeconds
+    ): void {
+        $key = sprintf(
+            'daily-route:recalculation:pending:%d:%s',
+            $userId,
+            $operationDate
+        );
+
+        if (! Cache::store('redis')->add(
+            $key,
+            true,
+            now()->addSeconds(max(30, $delaySeconds + 30))
+        )) {
+            return;
+        }
+
+        RecalculateDailyRouteJob::dispatch($userId, $operationDate)
+            ->onConnection('redis')
+            ->onQueue('route-optimization')
+            ->delay(now()->addSeconds($delaySeconds));
     }
 
     private function syncDeliveries(DeliveryDay $day, array $deliveries): void
@@ -225,9 +322,7 @@ class DailyRouteService
         $existing = $day->stops()
             ->whereIn('external_delivery_id', array_keys($prepared))
             ->get()
-            ->keyBy(static fn(DeliveryStop $stop): string =>
-                (string) $stop->external_delivery_id
-            );
+            ->keyBy(static fn (DeliveryStop $stop): string => (string) $stop->external_delivery_id);
 
         foreach ($prepared as $deliveryId => $attributes) {
             /** @var DeliveryStop|null $stop */
@@ -236,7 +331,7 @@ class DailyRouteService
             if ($stop === null) {
                 $day->stops()->create(array_merge([
                     'external_delivery_id' => $deliveryId,
-                    'status'               => 'pending',
+                    'status' => 'pending',
                 ], $attributes));
 
                 continue;
@@ -247,7 +342,7 @@ class DailyRouteService
             }
 
             $stop->update(array_merge($attributes, [
-                'status'       => 'pending',
+                'status' => 'pending',
                 'completed_at' => null,
             ]));
         }
@@ -270,15 +365,15 @@ class DailyRouteService
         $payload['id'] = $deliveryId;
 
         return [
-            'address'              => $this->nullableString($delivery['address'] ?? null),
-            'latitude'             => $latitude,
-            'longitude'            => $longitude,
-            'city'                 => $this->nullableString($delivery['city'] ?? null),
-            'priority'             => $this->normalizePriority(
+            'address' => $this->nullableString($delivery['address'] ?? null),
+            'latitude' => $latitude,
+            'longitude' => $longitude,
+            'city' => $this->nullableString($delivery['city'] ?? null),
+            'priority' => $this->normalizePriority(
                 (int) ($delivery['priority'] ?? self::MAX_PRIORITY)
             ),
             'service_time_seconds' => $this->resolveServiceSeconds($delivery),
-            'payload'              => $payload,
+            'payload' => $payload,
         ];
     }
 
@@ -301,48 +396,10 @@ class DailyRouteService
         $this->assertCoordinates($latitude, $longitude);
 
         return [
-            'current_latitude'  => $latitude,
+            'current_latitude' => $latitude,
             'current_longitude' => $longitude,
-            'last_position_at'  => now(),
+            'last_position_at' => now(),
         ];
-    }
-
-    private function recalculateRoute(DeliveryDay $day): void
-    {
-        if ($day->current_latitude === null || $day->current_longitude === null) {
-            return;
-        }
-
-        $startLatitude  = (float) $day->current_latitude;
-        $startLongitude = (float) $day->current_longitude;
-
-        if (! $this->validCoordinates($startLatitude, $startLongitude)) {
-            return;
-        }
-
-        /** @var array<int, DeliveryStop> $pendingStops */
-        $pendingStops = DeliveryStop::query()
-            ->where('delivery_day_id', $day->id)
-            ->where('status', 'pending')
-            ->lockForUpdate()
-            ->get()
-            ->all();
-
-        [$validStops, $invalidStops] = $this->partitionStops($pendingStops);
-        $this->clearRouteMetadata($invalidStops);
-
-        if ($validStops === []) {
-            return;
-        }
-
-        $groups        = $this->groupStopsByLocation($validStops);
-        $orderedGroups = $this->nearestNeighborByLocation(
-            $startLatitude,
-            $startLongitude,
-            $groups
-        );
-
-        $this->persistRouteGroups($orderedGroups);
     }
 
     /**
@@ -374,9 +431,7 @@ class DailyRouteService
      */
     private function groupStopsByLocation(array $stops): array
     {
-        usort($stops, fn(DeliveryStop $a, DeliveryStop $b): int =>
-            $this->compareStops($a, $b)
-        );
+        usort($stops, fn (DeliveryStop $a, DeliveryStop $b): int => $this->compareStops($a, $b));
 
         $rawGroups = [];
 
@@ -398,7 +453,7 @@ class DailyRouteService
         }
 
         return array_values(array_map(
-            fn(array $group): array=> $this->finalizeGroup($group['stops']),
+            fn (array $group): array => $this->finalizeGroup($group['stops']),
             $rawGroups
         ));
     }
@@ -505,28 +560,29 @@ class DailyRouteService
                 $addresses[$this->normalizeAddress($address)] = $address;
             }
 
-            $priority  = min(
+            $priority = min(
                 $priority,
                 $this->normalizePriority((int) $stop->priority)
             );
+
             $serviceSeconds += $this->persistedServiceSeconds($stop);
         }
 
         return [
-            'location_id'                   => $this->locationId($stops, $representative),
-            'representative'                => $representative,
-            'stops'                         => $stops,
-            'latitude'                      => (float) $representative->latitude,
-            'longitude'                     => (float) $representative->longitude,
-            'address'                       => $this->firstGroupValue($stops, $representative, 'address'),
-            'addresses'                     => array_values($addresses),
-            'city'                          => $this->firstGroupValue($stops, $representative, 'city'),
-            'priority'                      => $priority,
-            'delivery_count'                => count($stops),
-            'service_time_seconds'          => $serviceSeconds,
-            'planned_sequence'              => $sequences === [] ? null : min($sequences),
+            'location_id' => $this->locationId($stops, $representative),
+            'representative' => $representative,
+            'stops' => $stops,
+            'latitude' => (float) $representative->latitude,
+            'longitude' => (float) $representative->longitude,
+            'address' => $this->firstGroupValue($stops, $representative, 'address'),
+            'addresses' => array_values($addresses),
+            'city' => $this->firstGroupValue($stops, $representative, 'city'),
+            'priority' => $priority,
+            'delivery_count' => count($stops),
+            'service_time_seconds' => $serviceSeconds,
+            'planned_sequence' => $sequences === [] ? null : min($sequences),
             'distance_from_previous_meters' => null,
-            'estimated_travel_seconds'      => null,
+            'estimated_travel_seconds' => null,
         ];
     }
 
@@ -600,26 +656,24 @@ class DailyRouteService
     private function locationId(array $stops, DeliveryStop $representative): string
     {
         $addresses = collect($stops)
-            ->map(fn(DeliveryStop $stop): string =>
-                $this->normalizeAddress($stop->address)
-            )
-            ->filter(static fn(string $address): bool => $address !== '')
+            ->map(fn (DeliveryStop $stop): string => $this->normalizeAddress($stop->address))
+            ->filter(static fn (string $address): bool => $address !== '')
             ->unique()
             ->values();
 
         $identity = $addresses->count() === 1
             ? implode('|', [
-            'address',
-            $this->normalizeText($representative->city),
-            (string) $addresses->first(),
-            sprintf('%.4F', (float) $representative->latitude),
-            sprintf('%.4F', (float) $representative->longitude),
-        ])
+                'address',
+                $this->normalizeText($representative->city),
+                (string) $addresses->first(),
+                sprintf('%.4F', (float) $representative->latitude),
+                sprintf('%.4F', (float) $representative->longitude),
+            ])
             : sprintf(
-            'coordinate|%.5F|%.5F',
-            (float) $representative->latitude,
-            (float) $representative->longitude
-        );
+                'coordinate|%.5F|%.5F',
+                (float) $representative->latitude,
+                (float) $representative->longitude
+            );
 
         return 'loc_' . substr(hash('sha256', $identity), 0, 24);
     }
@@ -675,15 +729,15 @@ class DailyRouteService
                 );
 
                 $candidate = [
-                    'index'          => $index,
-                    'distance'       => $distance,
-                    'score'          => $this->routeScore(
+                    'index' => $index,
+                    'distance' => $distance,
+                    'score' => $this->routeScore(
                         $distance,
                         (int) $group['priority']
                     ),
-                    'priority'       => (int) $group['priority'],
+                    'priority' => (int) $group['priority'],
                     'delivery_count' => (int) $group['delivery_count'],
-                    'location_id'    => (string) $group['location_id'],
+                    'location_id' => (string) $group['location_id'],
                 ];
 
                 if ($best === null || $this->betterCandidate($candidate, $best)) {
@@ -753,6 +807,8 @@ class DailyRouteService
     /** @param array<int, array<string, mixed>> $groups */
     private function persistRouteGroups(array $groups): void
     {
+        $now = now();
+
         foreach ($groups as $group) {
             /** @var DeliveryStop $representative */
             $representative = $group['representative'];
@@ -761,19 +817,32 @@ class DailyRouteService
             $stops = $group['stops'];
 
             foreach ($stops as $stop) {
-                $isRepresentative = (string) $stop->id
-                === (string) $representative->id;
+                $isRepresentative = (string) $stop->id === (string) $representative->id;
+
+                $sequence = (int) $group['planned_sequence'];
+                $distance = $isRepresentative
+                    ? (int) $group['distance_from_previous_meters']
+                    : 0;
+                $travel = $isRepresentative
+                    ? (int) $group['estimated_travel_seconds']
+                    : 0;
+
+                if (
+                    (int) $stop->planned_sequence === $sequence
+                    && (int) ($stop->distance_from_previous_meters ?? 0) === $distance
+                    && (int) ($stop->estimated_travel_seconds ?? 0) === $travel
+                ) {
+                    continue;
+                }
 
                 DeliveryStop::query()
                     ->whereKey($stop->id)
+                    ->where('status', 'pending')
                     ->update([
-                        'planned_sequence'              => (int) $group['planned_sequence'],
-                        'distance_from_previous_meters' => $isRepresentative
-                            ? (int) $group['distance_from_previous_meters']
-                            : 0,
-                        'estimated_travel_seconds'      => $isRepresentative
-                            ? (int) $group['estimated_travel_seconds']
-                            : 0,
+                        'planned_sequence' => $sequence,
+                        'distance_from_previous_meters' => $distance,
+                        'estimated_travel_seconds' => $travel,
+                        'updated_at' => $now,
                     ]);
             }
         }
@@ -782,15 +851,23 @@ class DailyRouteService
     /** @param array<int, DeliveryStop> $stops */
     private function clearRouteMetadata(array $stops): void
     {
-        foreach ($stops as $stop) {
-            DeliveryStop::query()
-                ->whereKey($stop->id)
-                ->update([
-                    'planned_sequence'              => null,
-                    'distance_from_previous_meters' => null,
-                    'estimated_travel_seconds'      => null,
-                ]);
+        $stopIds = array_values(array_unique(array_map(
+            static fn (DeliveryStop $stop): int => (int) $stop->id,
+            $stops
+        )));
+
+        if ($stopIds === []) {
+            return;
         }
+
+        DeliveryStop::query()
+            ->whereIn('id', $stopIds)
+            ->update([
+                'planned_sequence' => null,
+                'distance_from_previous_meters' => null,
+                'estimated_travel_seconds' => null,
+                'updated_at' => now(),
+            ]);
     }
 
     /**
@@ -880,35 +957,36 @@ class DailyRouteService
         $groupStops = $group['stops'];
 
         $deliveries = array_map(
-            fn(DeliveryStop $stop): array=> $this->mapDelivery($stop),
+            fn (DeliveryStop $stop): array => $this->mapDelivery($stop),
             $groupStops
         );
+
         $latitude  = (float) $group['latitude'];
         $longitude = (float) $group['longitude'];
 
         return [
             // Compatibilidade: ainda é um delivery_id válido.
-            'id'                            => (string) $representative->external_delivery_id,
-            'location_id'                   => (string) $group['location_id'],
-            'address'                       => $group['address'],
-            'addresses'                     => $group['addresses'],
-            'latitude'                      => $latitude,
-            'longitude'                     => $longitude,
-            'city'                          => $group['city'],
-            'priority'                      => (int) $group['priority'],
-            'planned_sequence'              => $sequence,
+            'id' => (string) $representative->external_delivery_id,
+            'location_id' => (string) $group['location_id'],
+            'address' => $group['address'],
+            'addresses' => $group['addresses'],
+            'latitude' => $latitude,
+            'longitude' => $longitude,
+            'city' => $group['city'],
+            'priority' => (int) $group['priority'],
+            'planned_sequence' => $sequence,
             'distance_from_previous_meters' => $distanceMeters,
-            'estimated_travel_seconds'      => $estimatedTravelSeconds,
-            'service_time_seconds'          => (int) $group['service_time_seconds'],
-            'status'                        => 'pending',
-            'is_grouped'                    => (int) $group['delivery_count'] > 1,
-            'delivery_count'                => (int) $group['delivery_count'],
-            'delivery_ids'                  => array_column($deliveries, 'id'),
-            'deliveries'                    => $deliveries,
-            'navigation'                    => [
+            'estimated_travel_seconds' => $estimatedTravelSeconds,
+            'service_time_seconds' => (int) $group['service_time_seconds'],
+            'status' => 'pending',
+            'is_grouped' => (int) $group['delivery_count'] > 1,
+            'delivery_count' => (int) $group['delivery_count'],
+            'delivery_ids' => array_column($deliveries, 'id'),
+            'deliveries' => $deliveries,
+            'navigation' => [
                 'google_maps' => $this->googleMapsUrl($latitude, $longitude),
-                'waze'        => $this->wazeUrl($latitude, $longitude),
-                'maps_me'     => $this->mapsMeUrl($latitude, $longitude),
+                'waze' => $this->wazeUrl($latitude, $longitude),
+                'maps_me' => $this->mapsMeUrl($latitude, $longitude),
             ],
         ];
     }
@@ -916,38 +994,41 @@ class DailyRouteService
     private function mapDelivery(DeliveryStop $stop): array
     {
         return [
-            'id'                   => (string) $stop->external_delivery_id,
-            'address'              => $stop->address,
-            'latitude'             => (float) $stop->latitude,
-            'longitude'            => (float) $stop->longitude,
-            'city'                 => $stop->city,
-            'priority'             => $this->normalizePriority((int) $stop->priority),
+            'id' => (string) $stop->external_delivery_id,
+            'address' => $stop->address,
+            'latitude' => (float) $stop->latitude,
+            'longitude' => (float) $stop->longitude,
+            'city' => $stop->city,
+            'priority' => $this->normalizePriority((int) $stop->priority),
             'service_time_seconds' => $this->persistedServiceSeconds($stop),
-            'status'               => $stop->status,
-            'payload'              => $stop->payload,
+            'status' => $stop->status,
+            'payload' => $stop->payload,
         ];
     }
 
     private function calculateRouteSummary(Collection $stops): array
     {
         $travelSeconds = (int) $stops->sum(
-            static fn(array $stop): int =>
+            static fn (array $stop): int =>
             isset($stop['estimated_travel_seconds'])
             && is_numeric($stop['estimated_travel_seconds'])
                 ? max(0, (int) $stop['estimated_travel_seconds'])
                 : 0
         );
+
         $totalLocations  = $stops->count();
         $totalDeliveries = (int) $stops->sum(
-            static fn(array $stop): int =>
+            static fn (array $stop): int =>
             max(1, (int) ($stop['delivery_count'] ?? 1))
         );
+
         $groupedLocations = $stops->filter(
-            static fn(array $stop): bool =>
+            static fn (array $stop): bool =>
             (int) ($stop['delivery_count'] ?? 1) > 1
         )->count();
+
         $deliveriesInGroupedLocations = (int) $stops->sum(
-            static fn(array $stop): int =>
+            static fn (array $stop): int =>
             (int) ($stop['delivery_count'] ?? 1) > 1
                 ? (int) $stop['delivery_count']
                 : 0
@@ -955,21 +1036,22 @@ class DailyRouteService
 
         // Tempo operacional permanece por pacote; deslocamento é por local.
         $serviceSeconds = (int) $stops->sum(
-            static fn(array $stop): int => max(
+            static fn (array $stop): int => max(
                 0,
                 (int) ($stop['service_time_seconds'] ?? self::DEFAULT_SERVICE_TIME_SECONDS)
             )
         );
+
         $totalSeconds = $travelSeconds + $serviceSeconds;
 
         return [
             // Mantido por compatibilidade; agora significa locais físicos.
-            'total_stops'                       => $totalLocations,
-            'total_locations'                   => $totalLocations,
-            'total_deliveries'                  => $totalDeliveries,
-            'grouped_locations'                 => $groupedLocations,
-            'deliveries_in_grouped_locations'   => $deliveriesInGroupedLocations,
-            'duplicate_stops_eliminated'        => max(
+            'total_stops' => $totalLocations,
+            'total_locations' => $totalLocations,
+            'total_deliveries' => $totalDeliveries,
+            'grouped_locations' => $groupedLocations,
+            'deliveries_in_grouped_locations' => $deliveriesInGroupedLocations,
+            'duplicate_stops_eliminated' => max(
                 0,
                 $totalDeliveries - $totalLocations
             ),
@@ -977,21 +1059,21 @@ class DailyRouteService
                 self::DEFAULT_SERVICE_TIME_SECONDS,
                 60
             ),
-            'travel_only'                       => [
-                'seconds'   => $travelSeconds,
+            'travel_only' => [
+                'seconds' => $travelSeconds,
                 'formatted' => $this->formatDuration($travelSeconds),
             ],
-            'stops_only'                        => [
-                'seconds'   => $serviceSeconds,
+            'stops_only' => [
+                'seconds' => $serviceSeconds,
                 'formatted' => $this->formatDuration($serviceSeconds),
             ],
-            'total_with_stops'                  => [
-                'seconds'           => $totalSeconds,
-                'days'              => intdiv($totalSeconds, 86_400),
-                'hours'             => intdiv($totalSeconds % 86_400, 3_600),
-                'minutes'           => intdiv($totalSeconds % 3_600, 60),
+            'total_with_stops' => [
+                'seconds' => $totalSeconds,
+                'days' => intdiv($totalSeconds, 86_400),
+                'hours' => intdiv($totalSeconds % 86_400, 3_600),
+                'minutes' => intdiv($totalSeconds % 3_600, 60),
                 'seconds_remainder' => $totalSeconds % 60,
-                'formatted'         => $this->formatDuration($totalSeconds),
+                'formatted' => $this->formatDuration($totalSeconds),
             ],
         ];
     }
@@ -1005,8 +1087,8 @@ class DailyRouteService
         array $deliveryIds
     ): Collection {
         $ids = collect($deliveryIds)
-            ->map(static fn(mixed $id): string => trim((string) $id))
-            ->filter(static fn(string $id): bool => $id !== '')
+            ->map(static fn (mixed $id): string => trim((string) $id))
+            ->filter(static fn (string $id): bool => $id !== '')
             ->unique()
             ->values();
 
@@ -1025,7 +1107,8 @@ class DailyRouteService
 
         $foundIds = $stops
             ->pluck('external_delivery_id')
-            ->map(static fn(mixed $id): string => (string) $id);
+            ->map(static fn (mixed $id): string => (string) $id);
+
         $missing = $ids->diff($foundIds);
 
         if ($missing->isNotEmpty()) {
@@ -1050,18 +1133,25 @@ class DailyRouteService
     /** @param Collection<int, DeliveryStop> $stops */
     private function markStopsCompleted(Collection $stops): void
     {
-        $completedAt = now();
+        $stopIds = $stops
+            ->filter(static fn (DeliveryStop $stop): bool => $stop->status !== 'completed')
+            ->pluck('id')
+            ->values()
+            ->all();
 
-        foreach ($stops as $stop) {
-            if ($stop->status === 'completed') {
-                continue;
-            }
-
-            $stop->update([
-                'status'       => 'completed',
-                'completed_at' => $completedAt,
-            ]);
+        if ($stopIds === []) {
+            return;
         }
+
+        $now = now();
+
+        DeliveryStop::query()
+            ->whereIn('id', $stopIds)
+            ->update([
+                'status' => 'completed',
+                'completed_at' => $now,
+                'updated_at' => $now,
+            ]);
     }
 
     private function findDayOrFail(
@@ -1192,10 +1282,8 @@ class DailyRouteService
         return $value === '' ? null : $value;
     }
 
-    private function distanceBetweenStops(
-        DeliveryStop $a,
-        DeliveryStop $b
-    ): float {
+    private function distanceBetweenStops(DeliveryStop $a, DeliveryStop $b): float
+    {
         return $this->haversine(
             (float) $a->latitude,
             (float) $a->longitude,
@@ -1253,9 +1341,10 @@ class DailyRouteService
         $dLng = deg2rad($longitude2 - $longitude1);
 
         $a = sin($dLat / 2) ** 2
-         + cos(deg2rad($latitude1))
-         * cos(deg2rad($latitude2))
-         * sin($dLng / 2) ** 2;
+            + cos(deg2rad($latitude1))
+            * cos(deg2rad($latitude2))
+            * sin($dLng / 2) ** 2;
+
         $a = min(1.0, max(0.0, $a));
         $c = 2 * atan2(sqrt($a), sqrt(1 - $a));
 
